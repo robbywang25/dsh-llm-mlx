@@ -11,12 +11,11 @@ built-in OpenAI-compatible adapter and can optionally start and own
 No model weights are included. Managed startup is limited to Apple-silicon
 macOS and binds the server to `127.0.0.1`.
 
-The bundle also replaces DSH Desktop 2.0.3's macOS subprocess provider with the
-same upstream implementation loaded from the plugin dependency tree. This
-avoids a packaged `node-pty` path rewrite from `app.asar.unpacked` to the
-nonexistent `app.asar.unpacked.unpacked` directory. Read Only and Workspace
-Write still use DSH's built-in Seatbelt confinement. Linux and Windows process
-providers are unchanged.
+## Upgrading from 0.4
+
+Version 0.5.0 leaves terminal management with the host. Its install package has no runtime dependencies or native build scripts. Existing MLX routes, settings and the optional chat proxy retain their defaults.
+
+**DSH Desktop 2.0.3 users** who rely on the packaged PTY workaround should keep [v0.4.0](https://github.com/robbywang25/dsh-llm-mlx/releases/tag/v0.4.0) pinned until the desktop host can run its own terminal. Version 0.5 removes the old subprocess override and the `./macos-subprocess-fix` entry. Keep any profile with that explicit entry on the matching old build. The repository retains the historical implementation for regression tests. Do not relax dependency or sandbox policies to install it.
 
 ## Requirements
 
@@ -33,20 +32,20 @@ at `http://127.0.0.1:18080/v1`; in that mode DSH does not own its process.
 For the Web profile:
 
 ```bash
-dsh plugin --profile web add https://github.com/robbywang25/dsh-llm-mlx/releases/download/v0.4.0/dsh-llm-mlx-0.4.0.tgz
+dsh plugin --profile web add https://github.com/robbywang25/dsh-llm-mlx/releases/download/v0.5.0/dsh-llm-mlx-0.5.0.tgz
 ```
 
 For DSH Desktop's profile:
 
 ```bash
-dsh plugin --profile desktop add https://github.com/robbywang25/dsh-llm-mlx/releases/download/v0.4.0/dsh-llm-mlx-0.4.0.tgz
+dsh plugin --profile desktop add https://github.com/robbywang25/dsh-llm-mlx/releases/download/v0.5.0/dsh-llm-mlx-0.5.0.tgz
 ```
 
 The versioned release includes compiled `lib/` output and has no install lifecycle
 script. Git source installation is also available with `github:robbywang25/dsh-llm-mlx`.
 The dsh-market catalog is updated separately; check the artifact version in its entry.
 
-In v0.4.0, custom `RuntimeDependencies` adapters must provide `verifyModel`.
+Since v0.4.0, custom `RuntimeDependencies` adapters must provide `verifyModel`.
 The built-in adapter checks server-declared model metadata when `modelPath` is set;
 an unknown or different model now fails reuse. This does not attest to model weights
 or generation quality. The optional proxy's limits and interrupted-response behavior
@@ -198,6 +197,14 @@ direct model route. Programmatic callers can pass the same fields in `options.li
 
 Do not commit a user-specific model path to a public repository.
 
+### Startup and data handling in 0.5.0
+
+The managed startup clock begins when the child process is created. Health and model identity must both be confirmed within `startupTimeoutMs`. The default is 90 seconds. Valid values are integer milliseconds from 1,000 to 300,000. Unloading the plugin interrupts pending checks. Repeated shutdown calls share one cleanup. Separately managed services remain under their original owner's control.
+
+The proxy counts incoming bytes per SSE event. For a single JSON `data` line, it edits only a conflicting pair of fields inside the same `choices[].delta`. Other bytes, including long numeric IDs, comments and line endings, are preserved. Multi-line data and ambiguous repeated keys pass through unchanged.
+
+With `ccSwitchChatOnly` enabled, Chat Completions requests also drop legacy function declarations, tool results and tool content blocks. Where a tool result separated two plain assistant text fragments, the fragments are joined with a blank line. Existing adjacent turns, named authors and mixed media retain their boundaries. Send uncompressed UTF-8 JSON. Unknown roles, invalid JSON and messages without any remaining conversation receive a 400 response. Compressed bodies receive 415. Diagnostics omit model labels and message content.
+
 ## Defaults
 
 | Setting | Default |
@@ -232,9 +239,7 @@ URL.
 - The plugin does not upload weights, prompts, responses, credentials, or
   telemetry.
 - The placeholder `DSH_MLX_API_KEY` is not an external credential.
-- The macOS PTY compatibility provider changes only where the identical
-  upstream subprocess implementation and its native helper are loaded from;
-  it does not weaken DSH permission presets or bypass Seatbelt.
+- The host owns the terminal, permission presets and sandbox selection.
 - Unloading the plugin stops only the child process that the plugin owns. An
   independently managed server is never stopped.
 

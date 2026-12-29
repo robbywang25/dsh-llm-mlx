@@ -87,11 +87,11 @@ interface RuntimeDependencies {
     readonly platform: NodeJS.Platform;
     readonly arch: string;
     inspectModel(modelPath: string): Promise<void>;
-    isHealthy(url: string): Promise<boolean>;
-    verifyModel(endpoint: string, modelPath: string): Promise<ModelIdentityStatus>;
-    isPortOpen(host: string, port: number): Promise<boolean>;
+    isHealthy(url: string, signal?: AbortSignal): Promise<boolean>;
+    verifyModel(endpoint: string, modelPath: string, signal?: AbortSignal): Promise<ModelIdentityStatus>;
+    isPortOpen(host: string, port: number, signal?: AbortSignal): Promise<boolean>;
     spawnProcess(executable: string, args: readonly string[], env: NodeJS.ProcessEnv): ChildProcess;
-    sleep(milliseconds: number): Promise<void>;
+    sleep(milliseconds: number, signal?: AbortSignal): Promise<void>;
     now(): number;
     makeCacheDirectory(path: string): Promise<void>;
 }
@@ -101,7 +101,10 @@ declare function buildServerArgs(config: ResolvedConfig): string[];
 /** Accept the health payloads used by both supported local server packages. */
 declare function isHealthyPayload(body: unknown): boolean;
 /** Reuse a healthy loopback server or start and own one local MLX server process. */
-declare function ensureMlxRuntime(config: ResolvedConfig, logger: RuntimeLogger, dependencies?: RuntimeDependencies): Promise<RuntimeHandle>;
+declare function ensureMlxRuntime(config: ResolvedConfig, logger: RuntimeLogger, dependencies?: RuntimeDependencies, signal?: AbortSignal): Promise<RuntimeHandle>;
+
+/** Apply at most one data-line rewrite per event. All separators stay intact. */
+declare function normalizeCcSwitchSseBlock(block: string): string;
 
 interface CcSwitchProxyLogger {
     info(message: string): void;
@@ -134,8 +137,6 @@ interface ChatSanitizationResult {
     readonly removedToolMessages: number;
 }
 declare function sanitizeCcSwitchChatRequest(value: unknown): ChatSanitizationResult;
-/** Normalize complete SSE text while preserving its newline convention. */
-declare function normalizeCcSwitchSseBlock(block: string): string;
 /**
  * Start a loopback-only reverse proxy that makes MLX-VLM OpenAI SSE compatible
  * with CC Switch without changing the model server or the signed desktop app.

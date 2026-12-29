@@ -1,7 +1,7 @@
 {
   "name": "dsh-llm-mlx",
-  "version": "0.4.0",
-  "description": "DeepSeek Harness plugin for local MLX-LM and MLX-VLM models with loopback-only defaults, managed startup, and a macOS Desktop PTY compatibility provider",
+  "version": "0.5.0",
+  "description": "Loopback-only MLX-LM and MLX-VLM provider for DeepSeek Harness with optional managed startup and a local streaming adapter",
   "type": "module",
   "main": "./lib/index.js",
   "types": "./lib/index.d.ts",
@@ -10,15 +10,12 @@
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
     },
-    "./macos-subprocess-fix": {
-      "types": "./lib/macos-subprocess-fix.d.ts",
-      "default": "./lib/macos-subprocess-fix.js"
-    },
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
   "files": [
-    "lib",
+    "lib/index.js",
+    "lib/index.d.ts",
     "cordis.patch.yml",
     "README.md",
     "README.zh.md",
@@ -26,7 +23,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "compile": "tsup src/index.ts src/macos-subprocess-fix.ts --format esm --dts --clean --out-dir lib",
+    "compile": "tsup src/index.ts --format esm --dts --clean --out-dir lib",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "verify:dist": "npm run compile && git diff --exit-code -- lib && test -z \"$(git ls-files --others --exclude-standard -- lib)\"",
@@ -63,13 +60,11 @@
     "@deepseek-ai/dsh-llm-pi-ai": ">=0.1.0-rc.6 <0.1.1 || >=0.1.1-rc.1 <1.0.0",
     "@deepseek-ai/schemastery": "^3.18.1"
   },
-  "dependencies": {
-    "@deepseek-ai/dsh-subprocess-local": "0.1.1-rc.2"
-  },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.0.1",
     "@deepseek-ai/dsh-llm-pi-ai": "0.1.1-rc.2",
     "@deepseek-ai/dsh-subprocess": "0.1.1-rc.2",
+    "@deepseek-ai/dsh-subprocess-local": "0.1.1-rc.2",
     "@deepseek-ai/schemastery": "3.18.1",
     "@types/node": "24.10.1",
     "tsup": "8.5.1",

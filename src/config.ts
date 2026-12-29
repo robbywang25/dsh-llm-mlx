@@ -109,6 +109,10 @@ function cleanString(value: string, field: string): string {
 
 /** Resolve defaults and enforce the local-only process boundary. */
 export function resolveConfig(config: Config): ResolvedConfig {
+  const startupTimeoutMs = config.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS
+  if (!Number.isSafeInteger(startupTimeoutMs) || startupTimeoutMs < 1000 || startupTimeoutMs > 300_000) {
+    throw new Error('dsh-llm-mlx: startupTimeoutMs must be an integer from 1000 to 300000')
+  }
   const autoStart = config.autoStart ?? false
   const serverEngine = config.serverEngine ?? 'mlx-lm'
   const modelPath = config.modelPath === undefined ? undefined : cleanString(config.modelPath, 'modelPath')
@@ -135,7 +139,7 @@ export function resolveConfig(config: Config): ResolvedConfig {
     pythonExecutable: cleanString(config.pythonExecutable ?? 'python3', 'pythonExecutable'),
     host: '127.0.0.1',
     port: config.port ?? DEFAULT_PORT,
-    startupTimeoutMs: config.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS,
+    startupTimeoutMs,
     maxTokens: config.maxTokens ?? DEFAULT_MAX_TOKENS,
     ...(config.maxNumSeqs === undefined ? {} : { maxNumSeqs: config.maxNumSeqs }),
     ...(config.ccSwitchProxyPort === undefined ? {} : { ccSwitchProxyPort: config.ccSwitchProxyPort }),

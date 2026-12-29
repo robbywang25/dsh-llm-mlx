@@ -244,3 +244,98 @@ describe('bounded proxy with real loopback HTTP streams', () => {
     expect(await response.json()).toEqual({ error: 'local compatibility request too large' })
   })
 })
+
+it('disposing the proxy twice shares one close and releases the port', async () => {
+  const { proxy } = await serve((_req, reply) => reply.end('synthetic'))
+  const port = Number(new URL(proxy.endpoint).port)
+  const results = await Promise.allSettled([proxy.dispose(), proxy.dispose()])
+  proxies.splice(proxies.indexOf(proxy), 1)
+  expect(results.map(result => result.status)).toEqual(['fulfilled', 'fulfilled'])
+  await proxy.dispose()
+  const rebound = createServer()
+  upstreams.push(rebound)
+  rebound.listen(port, '127.0.0.1')
+  await once(rebound, 'listening')
+})
+
+describe('explicit chat-only mode', () => {
+  const payload = {
+    model: 'synthetic-model-label',
+    functions: [{ name: 'removed_handler' }], function_call: { name: 'removed_handler' },
+    tool_choice: 'auto', tools: [{ type: 'function' }], parallel_tool_calls: true,
+    messages: [
+      { role: 'developer', content: 'removed_bootstrap' },
+      { role: 'function', name: 'handler', content: 'removed_result' },
+      { role: 'assistant', content: null, function_call: { name: 'removed_call' } },
+      { role: 'user', content: [
+        { type: 'text', text: 'keep the word tool_result' },
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } },
+        { type: 'tool_result', content: 'removed_block' },
+      ] },
+      { role: 'assistant', content: [{ type: 'tool_use', name: 'removed_op' }, { type: 'text', text: 'keep one' }] },
+      { role: 'assistant', content: 'keep two', tool_calls: [{ type: 'function' }], tool_call_id: 'removed_id' },
+      { role: 'user', content: 'synthetic-user-content' },
+    ],
+  }
+  const echo: RequestListener = async (request, response) => {
+    const chunks: Buffer[] = []
+    for await (const chunk of request) chunks.push(chunk)
+    response.end(Buffer.concat(chunks))
+  }
+
+  it.each(['/chat/completions', '/chat/completions/'])('keeps ordinary text and image parts on %s', async route => {
+    const { proxy, logger } = await serve(echo, { chatOnly: true, diagnostics: true })
+    const response = await fetch(proxy.endpoint + route, { method: 'POST', body: JSON.stringify(payload) })
+    expect(response.status).toBe(200)
+    const body = await response.json() as typeof payload
+    expect(body.messages).toEqual([
+      expect.objectContaining({ role: 'system' }),
+      { role: 'user', content: (payload.messages[3].content as unknown[]).slice(0, 2) },
+      { role: 'assistant', content: [{ type: 'text', text: 'keep one' }] },
+      { role: 'assistant', content: 'keep two' },
+      payload.messages[6],
+    ])
+    expect(JSON.stringify(body)).not.toMatch(/removed_|"functions"|"tools"|"function_call"|"tool_choice"/)
+    expect(JSON.stringify(logger.info.mock.calls)).not.toMatch(/synthetic-|removed_|base64/)
+  })
+
+  it('leaves a normal, opt-out request byte-for-byte unchanged', async () => {
+    const { proxy } = await serve(echo)
+    const body = JSON.stringify(payload, null, 2)
+    const response = await fetch(proxy.endpoint + '/chat/completions', { method: 'POST', body })
+    expect(await response.text()).toBe(body)
+  })
+
+  it.each([
+    ['broken JSON', '{"messages":['],
+    ['non-object', 'null'],
+    ['missing messages', '{}'],
+    ['unknown role', '{"messages":[{"role":"unrecognized","content":"removed_unknown"}]}'],
+    ['tool-only request', '{"messages":[{"role":"function","content":"removed_tool"}]}'],
+  ])('rejects %s without forwarding the original body or logging its contents', async (_case, body) => {
+    let hits = 0
+    const { proxy, logger } = await serve((req, res) => { hits++; req.resume(); res.end() }, { chatOnly: true })
+    const response = await fetch(proxy.endpoint + '/chat/completions', { method: 'POST', body })
+    expect(response.status).toBe(400)
+    expect(await response.text()).not.toContain('removed_')
+    expect(hits).toBe(0)
+    expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('removed_')
+  })
+})
+
+it('rejects an unsupported encoding and invalid UTF-8 in chat-only mode without forwarding a body', async () => {
+  let received = 0
+  const { proxy } = await serve((req, res) => { req.resume(); received++; res.end() }, { chatOnly: true })
+  const url = proxy.endpoint + '/chat/completions'
+  const result = await fetch(url, {
+    method: 'POST', headers: { 'content-encoding': 'gzip' }, body: 'compressed',
+  })
+  expect(result.status).toBe(415)
+  await result.text()
+  const malformed: Uint8Array<ArrayBuffer> = new Uint8Array(
+    Buffer.concat([Buffer.from('{"messages":[{"role":"user","content":"'), Buffer.of(0xc2), Buffer.from('"}]}')]))
+  const another = await fetch(url, { method: 'POST', body: malformed })
+  expect(another.status).toBe(400)
+  await another.text()
+  expect(received).toBe(0)
+})

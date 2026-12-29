@@ -4,6 +4,7 @@ import { createConnection } from 'node:net'
 import { isAbsolute, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { tmpdir } from 'node:os'
+import { onceDispose } from './dispose.js'
 import type { ResolvedConfig } from './config.js'
 
 const HEALTH_POLL_MS = 250
@@ -29,11 +30,11 @@ export interface RuntimeDependencies {
   readonly platform: NodeJS.Platform
   readonly arch: string
   inspectModel(modelPath: string): Promise<void>
-  isHealthy(url: string): Promise<boolean>
-  verifyModel(endpoint: string, modelPath: string): Promise<ModelIdentityStatus>
-  isPortOpen(host: string, port: number): Promise<boolean>
+  isHealthy(url: string, signal?: AbortSignal): Promise<boolean>
+  verifyModel(endpoint: string, modelPath: string, signal?: AbortSignal): Promise<ModelIdentityStatus>
+  isPortOpen(host: string, port: number, signal?: AbortSignal): Promise<boolean>
   spawnProcess(executable: string, args: readonly string[], env: NodeJS.ProcessEnv): ChildProcess
-  sleep(milliseconds: number): Promise<void>
+  sleep(milliseconds: number, signal?: AbortSignal): Promise<void>
   now(): number
   makeCacheDirectory(path: string): Promise<void>
 }
@@ -99,15 +100,16 @@ async function inspectModel(modelPath: string): Promise<void> {
   }
 }
 
-async function isHealthy(url: string): Promise<boolean> {
-  return isHealthyPayload(await readIdentityJson(url))
+async function isHealthy(url: string, signal?: AbortSignal): Promise<boolean> {
+  return isHealthyPayload(await readIdentityJson(url, signal))
 }
 
-async function readIdentityJson(url: string): Promise<unknown> {
+async function readIdentityJson(url: string, owner?: AbortSignal): Promise<unknown> {
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), HEALTH_TIMEOUT_MS)
   try {
-    const response = await fetch(url, { signal: controller.signal, redirect: 'error' })
+    const signal = owner ? AbortSignal.any([owner, controller.signal]) : controller.signal
+    const response = await fetch(url, { signal, redirect: 'error' })
     if (!response.ok || response.body === null) return undefined
     const reader = response.body.getReader()
     const chunks: Uint8Array[] = []
@@ -144,7 +146,7 @@ function modelIds(body: unknown): string[] | undefined {
 }
 
 /** Check declared model identity, without generating text or loading a model. */
-export async function verifyModelIdentity(endpoint: string, modelPath: string): Promise<ModelIdentityStatus> {
+export async function verifyModelIdentity(endpoint: string, modelPath: string, signal?: AbortSignal): Promise<ModelIdentityStatus> {
   let base: URL
   try {
     base = new URL(endpoint)
@@ -155,8 +157,8 @@ export async function verifyModelIdentity(endpoint: string, modelPath: string): 
     return 'unavailable'
   }
   const [health, models, expected] = await Promise.all([
-    readIdentityJson(new URL('/health', base).href),
-    readIdentityJson(new URL('/v1/models', base).href),
+    readIdentityJson(new URL('/health', base).href, signal),
+    readIdentityJson(new URL('/v1/models', base).href, signal),
     canonicalModelPath(modelPath),
   ])
   const ids = modelIds(models)
@@ -183,9 +185,9 @@ export function isHealthyPayload(body: unknown): boolean {
   return status === 'ok' || status === 'healthy'
 }
 
-async function isPortOpen(host: string, port: number): Promise<boolean> {
+async function isPortOpen(host: string, port: number, signal?: AbortSignal): Promise<boolean> {
   return new Promise(resolve => {
-    const socket = createConnection({ host, port })
+    const socket = createConnection({ host, port, signal })
     const finish = (open: boolean): void => {
       socket.destroy()
       resolve(open)
@@ -211,8 +213,8 @@ const defaultDependencies: RuntimeDependencies = {
       windowsHide: true,
     })
   },
-  sleep: milliseconds => delay(milliseconds),
-  now: () => Date.now(),
+  sleep: (milliseconds, signal) => delay(milliseconds, undefined, { signal }),
+  now: () => performance.now(),
   makeCacheDirectory: path => mkdir(path, { recursive: true, mode: 0o700 }).then(() => undefined),
 }
 
@@ -225,7 +227,10 @@ interface ExitState {
 function observeExit(child: ChildProcess): { promise: Promise<ExitState>, exited: () => boolean } {
   let settled = false
   const promise = new Promise<ExitState>(resolve => {
-    child.once('error', error => {
+    child.on('error', error => {
+      // A failed spawn never owned a process. After spawn, an error may
+      // instead mean a signal could not be delivered. Wait for actual exit.
+      if (child.pid !== undefined) return
       settled = true
       resolve({ code: null, signal: null, error })
     })
@@ -237,14 +242,39 @@ function observeExit(child: ChildProcess): { promise: Promise<ExitState>, exited
   return { promise, exited: () => settled }
 }
 
-async function terminate(child: ChildProcess, exit: ReturnType<typeof observeExit>, sleep: RuntimeDependencies['sleep']): Promise<void> {
+type ObservedExit = ReturnType<typeof observeExit>
+
+/** A losing grace timer must not keep the process alive after a prompt exit. */
+async function waitForExit(exit: ObservedExit, sleep: RuntimeDependencies['sleep'], graceMs: number): Promise<void> {
+  const waiting = new AbortController()
+  try {
+    await Promise.race([exit.promise, sleep(graceMs, waiting.signal)])
+  } finally {
+    waiting.abort()
+  }
+}
+
+async function terminate(child: ChildProcess, exit: ObservedExit, sleep: RuntimeDependencies['sleep']): Promise<void> {
   if (exit.exited()) return
   child.kill('SIGTERM')
-  await Promise.race([exit.promise, sleep(STOP_GRACE_MS)])
+  await waitForExit(exit, sleep, STOP_GRACE_MS)
   if (!exit.exited()) {
     child.kill('SIGKILL')
-    await Promise.race([exit.promise, sleep(1_000)])
+    await waitForExit(exit, sleep, 1_000)
   }
+  if (!exit.exited()) throw new Error('dsh-llm-mlx: could not confirm managed server shutdown')
+}
+
+/** Also interrupt waits on injected probes which ignore the optional signal. */
+function interruptible<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return pending
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason)
+    const detach = () => signal.removeEventListener('abort', abort)
+    if (signal.aborted) abort()
+    else signal.addEventListener('abort', abort, { once: true })
+    pending.then(value => { detach(); resolve(value) }, error => { detach(); reject(error) })
+  })
 }
 
 function exitDescription(state: ExitState): string {
@@ -258,12 +288,17 @@ export async function ensureMlxRuntime(
   config: ResolvedConfig,
   logger: RuntimeLogger,
   dependencies: RuntimeDependencies = defaultDependencies,
+  signal?: AbortSignal,
 ): Promise<RuntimeHandle> {
+  signal?.throwIfAborted()
   const endpoint = endpointFor(config)
   const healthUrl = healthUrlFor(config)
-  if (await dependencies.isHealthy(healthUrl)) {
+  const healthy = await interruptible(dependencies.isHealthy(healthUrl, signal), signal)
+  signal?.throwIfAborted()
+  if (healthy) {
     if (config.modelPath !== undefined) {
-      const identity = await dependencies.verifyModel(endpoint, config.modelPath)
+      const identity = await interruptible(dependencies.verifyModel(endpoint, config.modelPath, signal), signal)
+      signal?.throwIfAborted()
       if (identity !== 'matched') {
         throw new Error(identity === 'mismatched'
           ? `dsh-llm-mlx: healthy server at ${endpoint} reports a different model; existing process was not changed`
@@ -284,52 +319,69 @@ export async function ensureMlxRuntime(
   if (config.modelPath === undefined) {
     throw new Error('dsh-llm-mlx: modelPath is required for managed startup')
   }
-  if (await dependencies.isPortOpen(config.host, config.port)) {
+  const occupied = await interruptible(dependencies.isPortOpen(config.host, config.port, signal), signal)
+  signal?.throwIfAborted()
+  if (occupied) {
     throw new Error(`dsh-llm-mlx: loopback port ${String(config.port)} is occupied by a non-healthy service`)
   }
 
-  await dependencies.inspectModel(config.modelPath)
+  await interruptible(dependencies.inspectModel(config.modelPath), signal)
+  signal?.throwIfAborted()
   const cacheDirectory = join(tmpdir(), 'dsh-llm-mlx-hf-cache')
-  await dependencies.makeCacheDirectory(cacheDirectory)
+  await interruptible(dependencies.makeCacheDirectory(cacheDirectory), signal)
+  signal?.throwIfAborted()
   const child = dependencies.spawnProcess(config.pythonExecutable, buildServerArgs(config), {
     ...process.env,
     HF_HUB_CACHE: process.env.HF_HUB_CACHE ?? cacheDirectory,
   })
   child.stderr?.resume()
   const exit = observeExit(child)
+  const dispose = onceDispose(() => terminate(child, exit, dependencies.sleep))
   const deadline = dependencies.now() + config.startupTimeoutMs
+  const timeout = new Error(`dsh-llm-mlx: ${config.serverEngine} server did not become healthy with the configured model within ${String(config.startupTimeoutMs)} ms`)
+  const stopped = (state: ExitState) => new Error(
+    `dsh-llm-mlx: ${config.serverEngine} server stopped during startup (${exitDescription(state)})`,
+  )
+  const startup = new AbortController()
+  const checking = signal ? AbortSignal.any([signal, startup.signal]) : startup.signal
+  const alarm = setTimeout(() => startup.abort(timeout), config.startupTimeoutMs)
+  void exit.promise.then(state => { if (!startup.signal.aborted) startup.abort(stopped(state)) })
 
+  // A queued timer may run after an already-resolved network callback.
+  // Check the clock after each stage, including the final identity lookup.
+  const remaining = (): number => {
+    checking.throwIfAborted()
+    const ms = deadline - dependencies.now()
+    if (ms <= 0) throw timeout
+    return ms
+  }
   try {
-    while (dependencies.now() < deadline) {
-      if (await dependencies.isHealthy(healthUrl)) {
-        const identity = await dependencies.verifyModel(endpoint, config.modelPath)
-        if (exit.exited()) {
-          throw new Error(`dsh-llm-mlx: ${config.serverEngine} server stopped during startup (${exitDescription(await exit.promise)})`)
-        }
+    while (true) {
+      remaining()
+      const healthy = await interruptible(dependencies.isHealthy(healthUrl, checking), checking)
+      remaining()
+      if (healthy) {
+        const identity = await interruptible(dependencies.verifyModel(endpoint, config.modelPath, checking), checking)
+        remaining()
+        if (exit.exited()) throw stopped(await exit.promise)
         if (identity === 'mismatched') {
           throw new Error(`dsh-llm-mlx: server at ${endpoint} reports a different model during managed startup`)
         }
         if (identity === 'matched') {
           logger.info(`dsh-llm-mlx: managed loopback server is healthy with the configured model at ${endpoint}`)
-          return {
-            mode: 'spawned',
-            endpoint,
-            ...(child.pid === undefined ? {} : { pid: child.pid }),
-            dispose: () => terminate(child, exit, dependencies.sleep),
-          }
+          return { mode: 'spawned', endpoint, ...(child.pid === undefined ? {} : { pid: child.pid }), dispose }
         }
       }
-      const state = await Promise.race([
-        exit.promise.then(value => ({ kind: 'exit' as const, value })),
-        dependencies.sleep(HEALTH_POLL_MS).then(() => ({ kind: 'tick' as const })),
-      ])
-      if (state.kind === 'exit') {
-        throw new Error(`dsh-llm-mlx: ${config.serverEngine} server stopped during startup (${exitDescription(state.value)})`)
-      }
+      const wait = Math.min(HEALTH_POLL_MS, remaining())
+      await interruptible(dependencies.sleep(wait, checking), checking)
     }
-    throw new Error(`dsh-llm-mlx: ${config.serverEngine} server did not become healthy with the configured model within ${String(config.startupTimeoutMs)} ms`)
   } catch (error) {
-    await terminate(child, exit, dependencies.sleep)
-    throw error
+    const reason = checking.aborted ? checking.reason : error
+    startup.abort()
+    await dispose()
+    throw reason
+  } finally {
+    clearTimeout(alarm)
+    startup.abort()
   }
 }

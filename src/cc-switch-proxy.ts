@@ -1,7 +1,9 @@
 import { createServer, request as httpRequest, type IncomingHttpHeaders, type Server } from 'node:http'
-import { StringDecoder } from 'node:string_decoder'
-import { Transform, type TransformCallback } from 'node:stream'
+import { CcSwitchSseNormalizer } from './sse.js'
+import { onceDispose } from './dispose.js'
 import { createUpstreamBudget, resolveProxyLimits, type CcSwitchProxyLimits } from './proxy-budgets.js'
+
+export { normalizeCcSwitchSseBlock } from './sse.js'
 
 const LOOPBACK_HOST = '127.0.0.1'
 
@@ -64,11 +66,29 @@ const CHAT_ONLY_SYSTEM_PROMPT = [
   'Do not use tools, access files, or claim actions you did not perform.',
 ].join(' ')
 
+const TOOL_PARTS = new Set([
+  'tool_use', 'tool_result', 'tool_call', 'tool_calls', 'tool_response', 'tool_reference',
+  'server_tool_use', 'function_call', 'function_call_output', 'function_result',
+])
+const CHAT_ROLES = new Set(['system', 'developer', 'assistant', 'user', 'tool', 'function'])
+
+function validChatInput(value: unknown): value is Record<string, unknown> & { messages: unknown[] } {
+  return isRecord(value) && Array.isArray(value.messages) && value.messages.every(message =>
+    isRecord(message) && typeof message.role === 'string' && CHAT_ROLES.has(message.role))
+}
+
+function plainAssistant(message?: Record<string, unknown>): message is { role: 'assistant', content: string } {
+  return message?.role === 'assistant' && typeof message.content === 'string' && Object.keys(message).length === 2
+}
+
 export function sanitizeCcSwitchChatRequest(value: unknown): ChatSanitizationResult {
   if (!isRecord(value)) {
     return { value, removedTools: 0, replacedAgentMessages: 0, removedToolMessages: 0 }
   }
-  const removedTools = Array.isArray(value.tools) ? value.tools.length : 0
+  const removedTools = (Array.isArray(value.tools) ? value.tools.length : 0)
+    + (Array.isArray(value.functions) ? value.functions.length : 0)
+  delete value.functions
+  delete value.function_call
   delete value.tools
   delete value.tool_choice
   delete value.parallel_tool_calls
@@ -77,91 +97,46 @@ export function sanitizeCcSwitchChatRequest(value: unknown): ChatSanitizationRes
   let removedToolMessages = 0
   if (Array.isArray(value.messages)) {
     const conversation: Record<string, unknown>[] = []
+    let removedResult = false
     for (const message of value.messages) {
       if (!isRecord(message)) continue
       if (message.role === 'system' || message.role === 'developer') {
+        removedResult = false
         replacedAgentMessages += 1
         continue
       }
-      if (message.role === 'tool') {
+      if (message.role === 'tool' || message.role === 'function') {
+        removedResult = true
         removedToolMessages += 1
         continue
       }
       const cleanMessage = { ...message }
       delete cleanMessage.tool_calls
+      delete cleanMessage.tool_call_id
       delete cleanMessage.function_call
-      conversation.push(cleanMessage)
+      if (Array.isArray(message.content)) {
+        cleanMessage.content = message.content.filter(part =>
+          !isRecord(part) || typeof part.type !== 'string' || !TOOL_PARTS.has(part.type))
+      }
+      const content = cleanMessage.content
+      const empty = content == null || content === '' || (Array.isArray(content) && content.length === 0)
+      if (empty && !cleanMessage.audio && !cleanMessage.refusal) {
+        if (message.tool_calls || message.function_call || Array.isArray(message.content)) removedToolMessages++
+        continue
+      }
+      // Removing a tool result can split one answer into two consecutive
+      // assistant turns. Keep author metadata and mixed content independent.
+      const previous = conversation.at(-1)
+      if (removedResult && plainAssistant(previous) && plainAssistant(cleanMessage)) {
+        previous.content += '\n\n' + cleanMessage.content
+      } else {
+        conversation.push(cleanMessage)
+      }
+      removedResult = false
     }
     value.messages = [{ role: 'system', content: CHAT_ONLY_SYSTEM_PROMPT }, ...conversation]
   }
   return { value, removedTools, replacedAgentMessages, removedToolMessages }
-}
-
-function normalizeDataLine(line: string): string {
-  const match = /^(data:\s*)(.*)$/.exec(line)
-  if (match === null || match[2] === '[DONE]') return line
-  try {
-    const parsed: unknown = JSON.parse(match[2])
-    return `${match[1]}${JSON.stringify(normalizeCcSwitchOpenAiChunk(parsed))}`
-  } catch {
-    return line
-  }
-}
-
-/** Normalize complete SSE text while preserving its newline convention. */
-export function normalizeCcSwitchSseBlock(block: string): string {
-  const newline = block.includes('\r\n') ? '\r\n' : '\n'
-  return block.split(/\r?\n/).map(normalizeDataLine).join(newline)
-}
-
-function takeSseBlock(buffer: string): { block: string, rest: string } | undefined {
-  const match = /\r?\n\r?\n/.exec(buffer)
-  if (match === null) return undefined
-  const end = match.index + match[0].length
-  return { block: buffer.slice(0, end), rest: buffer.slice(end) }
-}
-
-class CcSwitchSseNormalizer extends Transform {
-  private readonly decoder = new StringDecoder('utf8')
-  private buffer = ''
-
-  constructor(private readonly maxEventBytes: number) {
-    super()
-  }
-
-  override _transform(chunk: Buffer, _encoding: BufferEncoding, callback: TransformCallback): void {
-    try {
-      this.buffer += this.decoder.write(chunk)
-      this.flushCompleteBlocks()
-      callback()
-    } catch (error) {
-      callback(error as Error)
-    }
-  }
-
-  override _flush(callback: TransformCallback): void {
-    try {
-      this.buffer += this.decoder.end()
-      this.flushCompleteBlocks()
-      if (this.buffer.length > 0) this.push(normalizeCcSwitchSseBlock(this.buffer))
-      this.buffer = ''
-      callback()
-    } catch (error) {
-      callback(error as Error)
-    }
-  }
-
-  private flushCompleteBlocks(): void {
-    while (true) {
-      const next = takeSseBlock(this.buffer)
-      if (Buffer.byteLength(next?.block ?? this.buffer, 'utf8') > this.maxEventBytes) {
-        throw new Error('local MLX upstream SSE event too large')
-      }
-      if (next === undefined) return
-      this.push(normalizeCcSwitchSseBlock(next.block))
-      this.buffer = next.rest
-    }
-  }
 }
 
 function responseHeaders(headers: IncomingHttpHeaders, transformed: boolean): IncomingHttpHeaders {
@@ -211,7 +186,7 @@ export async function startCcSwitchCompatibilityProxy(
     }
     const sanitizeChatRequest = options.chatOnly === true
       && clientRequest.method === 'POST'
-      && requested.pathname.endsWith('/chat/completions')
+      && /\/chat\/completions\/?$/.test(requested.pathname)
     const forwardedHeaders: IncomingHttpHeaders = {
       ...clientRequest.headers,
       host: `${LOOPBACK_HOST}:${upstream.port}`,
@@ -325,12 +300,22 @@ export async function startCcSwitchCompatibilityProxy(
     clientRequest.once('end', () => {
       if (settled) return
       const body = Buffer.concat(chunks)
+      chunks.length = 0
+      const encoding = clientRequest.headers['content-encoding']?.toLowerCase()
+      if (encoding && encoding !== 'identity') {
+        fail(415, 'chat-only mode requires an uncompressed JSON request')
+        return
+      }
       try {
-        const parsed: unknown = JSON.parse(body.toString('utf8'))
-        if (options.diagnostics === true && isRecord(parsed)) {
+        const parsed: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body))
+        if (!validChatInput(parsed)) {
+          fail(400, 'chat-only mode requires a valid messages array')
+          return
+        }
+        if (options.diagnostics === true) {
           logger.info([
             'dsh-llm-mlx: CC Switch diagnostic request',
-            `model=${typeof parsed.model === 'string' ? parsed.model : 'unknown'}`,
+            `hasModel=${String(typeof parsed.model === 'string')}`,
             `stream=${String(parsed.stream === true)}`,
             `maxTokens=${typeof parsed.max_tokens === 'number' ? String(parsed.max_tokens) : 'unset'}`,
             `messages=${Array.isArray(parsed.messages) ? String(parsed.messages.length) : '0'}`,
@@ -338,6 +323,10 @@ export async function startCcSwitchCompatibilityProxy(
           ].join(' '))
         }
         const sanitized = sanitizeCcSwitchChatRequest(parsed)
+        if (parsed.messages.length <= 1) {
+          fail(400, 'chat-only mode requires user or assistant content')
+          return
+        }
         const payload = Buffer.from(JSON.stringify(sanitized.value))
         upstreamRequest.setHeader('content-length', String(payload.length))
         if (sanitized.removedTools > 0) {
@@ -348,8 +337,8 @@ export async function startCcSwitchCompatibilityProxy(
         }
         upstreamRequest.end(payload)
       } catch {
-        upstreamRequest.setHeader('content-length', String(body.length))
-        upstreamRequest.end(body)
+        // A failed rewrite must never forward the original agent payload.
+        fail(400, 'invalid local chat-only request')
       }
     })
   })
@@ -369,12 +358,15 @@ export async function startCcSwitchCompatibilityProxy(
     throw new Error('dsh-llm-mlx: CC Switch compatibility proxy did not bind a TCP port')
   }
   const endpoint = `http://${LOOPBACK_HOST}:${String(address.port)}/v1`
-  logger.info(`dsh-llm-mlx: CC Switch SSE compatibility proxy is listening at ${endpoint}`)
-  return {
-    endpoint,
-    dispose: async () => {
-      for (const cancel of activeRequests) cancel()
-      await closeServer(server)
-    },
+  const dispose = onceDispose(async () => {
+    for (const cancel of activeRequests) cancel()
+    await closeServer(server)
+  })
+  try {
+    logger.info(`dsh-llm-mlx: CC Switch SSE compatibility proxy is listening at ${endpoint}`)
+    return { endpoint, dispose }
+  } catch (error) {
+    await dispose()
+    throw error
   }
 }

@@ -11,11 +11,11 @@
 仓库不包含任何模型权重。托管启动仅支持 Apple 芯片 macOS，服务固定绑定
 `127.0.0.1`。
 
-本 bundle 还会在 macOS 上用插件依赖树里的同一份上游实现替换 DSH Desktop
-2.0.3 的 subprocess provider，规避 packaged `node-pty` 把
-`app.asar.unpacked` 再改成不存在的 `app.asar.unpacked.unpacked` 路径。Read
-Only／Workspace Write 仍走 DSH 内置 Seatbelt 隔离；Linux 与 Windows 的进程
-provider 不变。
+## 从 0.4 升级
+
+0.5.0 将终端管理交给宿主，安装包不包含原生构建脚本或额外的运行时依赖。原有模型路由、配置及可选聊天代理的默认值保持不变。
+
+**DSH Desktop 2.0.3 用户**如果还依赖旧版的终端兼容修复，请保留固定版本 [v0.4.0](https://github.com/robbywang25/dsh-llm-mlx/releases/tag/v0.4.0)，等桌面宿主可以独立运行终端后再升级。0.5 已移除该替换逻辑和 `./macos-subprocess-fix` 入口。手动指定了这个入口的配置也应留在对应旧版本。仓库保留原实现用于回归测试，无需更改依赖安装和系统隔离策略。
 
 ## 前置条件
 
@@ -32,20 +32,20 @@ OpenAI-compatible 服务；这种模式下 DSH 不拥有该进程。
 安装到 Web profile：
 
 ```bash
-dsh plugin --profile web add https://github.com/robbywang25/dsh-llm-mlx/releases/download/v0.4.0/dsh-llm-mlx-0.4.0.tgz
+dsh plugin --profile web add https://github.com/robbywang25/dsh-llm-mlx/releases/download/v0.5.0/dsh-llm-mlx-0.5.0.tgz
 ```
 
 安装到 DSH Desktop profile：
 
 ```bash
-dsh plugin --profile desktop add https://github.com/robbywang25/dsh-llm-mlx/releases/download/v0.4.0/dsh-llm-mlx-0.4.0.tgz
+dsh plugin --profile desktop add https://github.com/robbywang25/dsh-llm-mlx/releases/download/v0.5.0/dsh-llm-mlx-0.5.0.tgz
 ```
 
 固定版本的 Release 包含已经构建好的 `lib/`，没有安装期 lifecycle script。
 也可通过 `github:robbywang25/dsh-llm-mlx` 安装 Git 源码。dsh-market 目录独立更新，
 使用时应核对条目中的制品版本。
 
-v0.4.0 的自定义 `RuntimeDependencies` 适配器需要提供 `verifyModel`。设置
+自 v0.4.0 起，自定义 `RuntimeDependencies` 适配器需要提供 `verifyModel`。设置
 `modelPath` 时，内置适配器会校验服务器声明的模型元数据；身份未知或不匹配会拒绝
 复用。这不证明权重内容或生成质量。可选代理的预算和中断响应行为见下文。
 
@@ -177,6 +177,14 @@ JSON 响应直接转发，不收集完整正文。超时在输出开始前返回
 
 不要把某位用户的本机模型路径提交到公共仓库。
 
+### 0.5.0 的启动和数据处理
+
+托管模式从创建子进程开始计时，健康和模型身份都要在 `startupTimeoutMs` 内完成。默认值为 90 秒，可设置为 1 秒至 5 分钟的整数毫秒值。卸载会取消仍在等待的检测。关闭代理和自启进程可重复调用。插件只负责自己启动的服务，外部服务由原管理者关闭。
+
+流式兼容层按收到的字节计算单个事件长度。遇到只有一行 `data` 的标准 JSON 事件时，只处理同一 `choices[].delta` 内冲突的两个字段。其他位置的长数字、注释和换行保持原样。多行数据与含义不明确的重复字段保留原文。
+
+仅在启用 `ccSwitchChatOnly` 时，Chat Completions 请求会移除旧版函数声明、工具结果及工具内容块。去掉工具结果后，相邻的两条无额外字段的纯文本助手回复会用一个空行连接。原本连续的消息、具名作者和图文分块保留原有边界。请求需要未压缩的 UTF-8 JSON。格式不支持、角色无法识别或过滤后没有对话内容时返回 400，压缩请求返回 415。模型标识和消息正文不写入诊断日志。
+
 ## 默认值
 
 | 设置 | 默认值 |
@@ -206,7 +214,7 @@ JSON 响应直接转发，不收集完整正文。超时在输出开始前返回
 - Python 使用参数数组启动，不经过 shell。
 - 插件不上传权重、prompt、回复、凭据或遥测。
 - `DSH_MLX_API_KEY` 只是本机占位符，不是外部凭据。
-- macOS PTY 兼容 provider 只改变同一份上游 subprocess 实现及其原生 helper 的加载位置，不削弱 DSH 权限 preset，也不绕过 Seatbelt。
+- 终端、权限预设和隔离策略由宿主管理。
 - 插件卸载时只停止自己创建的子进程，不会停止独立管理的服务。
 
 MLX HTTP 服务用于本机开发。请只在回环地址使用，不要直接暴露到

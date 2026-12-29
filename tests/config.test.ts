@@ -63,3 +63,7 @@ describe('resolveConfig', () => {
     expect(() => Config({ ccSwitchProxyLimits: { firstByteTimeoutMs: 0 } })).toThrow()
   })
 })
+
+it.each([0, 999, 1000.5, 300001, Number.NaN, Infinity])('validates the same startup limit outside the schema for %s', value => {
+  expect(() => resolveConfig({ startupTimeoutMs: value })).toThrow(/startupTimeoutMs/)
+})

@@ -100,7 +100,7 @@ describe('ensureMlxRuntime', () => {
     const deps = dependencies({ isHealthy: vi.fn(async () => true) })
     const handle = await ensureMlxRuntime(resolveConfig({ modelPath: '/models/qwen' }), logger, deps)
     expect(handle.mode).toBe('reused')
-    expect(deps.verifyModel).toHaveBeenCalledExactlyOnceWith('http://127.0.0.1:18080/v1', '/models/qwen')
+    expect(deps.verifyModel).toHaveBeenCalledExactlyOnceWith('http://127.0.0.1:18080/v1', '/models/qwen', undefined)
     await handle.dispose()
     expect(deps.spawnProcess).not.toHaveBeenCalled()
     expect(deps.inspectModel).not.toHaveBeenCalled()
@@ -213,6 +213,174 @@ describe('ensureMlxRuntime', () => {
     await expect(ensureMlxRuntime(
       resolveConfig({ autoStart: true, modelPath: '/models/qwen' }), logger, deps,
     )).rejects.toThrow(/stopped during startup/)
+    expect(child.kill).not.toHaveBeenCalled()
+  })
+})
+
+describe('managed lifetime', () => {
+  const config = resolveConfig({ autoStart: true, modelPath: '/models/qwen', startupTimeoutMs: 1000 })
+  const healthyAfterSpawn = () => vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true)
+
+  it.each([1000, 1150])('rejects an identity completed at %i ms without announcing readiness', async elapsed => {
+    let now = 0
+    const child = childProcess()
+    const localLog = { info: vi.fn(), warn: vi.fn() }
+    const deps = dependencies({
+      now: () => now, isHealthy: healthyAfterSpawn(), spawnProcess: () => child,
+      verifyModel: async () => { now = elapsed; return 'matched' },
+    })
+    await expect(ensureMlxRuntime(config, localLog, deps)).rejects.toThrow(/within 1000 ms/)
+    expect(localLog.info).not.toHaveBeenCalled()
+    expect(child.kill).toHaveBeenCalledExactlyOnceWith('SIGTERM')
+  })
+
+  it('does not begin another identity check after the health budget has elapsed', async () => {
+    let now = 0
+    const deps = dependencies({
+      now: () => now,
+      isHealthy: vi.fn().mockResolvedValueOnce(false).mockImplementation(async () => { now = 1001; return true }),
+    })
+    await expect(ensureMlxRuntime(config, logger, deps)).rejects.toThrow(/within 1000 ms/)
+    expect(deps.verifyModel).not.toHaveBeenCalled()
+  })
+
+  it('accepts a timely match and shares one shutdown across callers', async () => {
+    let now = 0
+    const child = childProcess()
+    const deps = dependencies({
+      isHealthy: healthyAfterSpawn(), now: () => now, spawnProcess: () => child,
+      verifyModel: async () => { now = 999; return 'matched' },
+    })
+    const runtime = await ensureMlxRuntime(config, logger, deps)
+    await Promise.all([runtime.dispose(), runtime.dispose(), runtime.dispose()])
+    await runtime.dispose()
+    expect(child.kill).toHaveBeenCalledExactlyOnceWith('SIGTERM')
+  })
+
+  it('stops polling as soon as the child exits, even with model verification pending', async () => {
+    let release!: (value: 'matched') => void
+    let ready!: () => void
+    const started = new Promise<void>(resolve => { ready = resolve })
+    const child = childProcess()
+    const deps = dependencies({
+      spawnProcess: () => child, isHealthy: healthyAfterSpawn(),
+      verifyModel: () => new Promise<'matched'>(resolve => { release = resolve; ready() }),
+    })
+    const result = ensureMlxRuntime(config, logger, deps)
+    let failed = false
+    void result.catch(() => { failed = true })
+    await started
+    child.emit('exit', 2, null)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    const failedBeforeResponse = failed
+    release('matched')
+    await expect(result).rejects.toThrow(/stopped during startup/)
+    expect(failedBeforeResponse).toBe(true)
+    expect(child.kill).not.toHaveBeenCalled()
+  })
+
+  it('a deadline cancels an in-flight probe and ignores its late success', async () => {
+    vi.useFakeTimers()
+    try {
+      let release!: (status: 'matched') => void
+      let probe: AbortSignal | undefined
+      const child = childProcess()
+      const localLog = { info: vi.fn(), warn: vi.fn() }
+      const deps = dependencies({
+        now: Date.now, spawnProcess: () => child, isHealthy: healthyAfterSpawn(),
+        verifyModel: (_endpoint: string, _path: string, signal?: AbortSignal) => {
+          probe = signal
+          return new Promise<'matched'>(resolve => { release = resolve })
+        },
+      })
+      const start = ensureMlxRuntime(config, localLog, deps)
+      const result = start.catch(err => err as Error)
+      await vi.advanceTimersByTimeAsync(1000)
+      const cancelled = probe?.aborted
+      release('matched')
+      expect(await result).toBeInstanceOf(Error)
+      expect(cancelled).toBe(true)
+      expect(localLog.info).not.toHaveBeenCalled()
+      expect(child.kill).toHaveBeenCalledExactlyOnceWith('SIGTERM')
+      expect(vi.getTimerCount()).toBe(0)
+    } finally { vi.useRealTimers() }
+  })
+
+  it('a cancelled start does not spawn after the file check completes', async () => {
+    const controller = new AbortController()
+    const deps = dependencies({ inspectModel: async () => { controller.abort() } })
+    await expect(ensureMlxRuntime(config, logger, deps, controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
+    expect(deps.spawnProcess).not.toHaveBeenCalled()
+    expect(deps.makeCacheDirectory).not.toHaveBeenCalled()
+  })
+
+  it('cancelling while identity is pending stops the owned child once and never reports healthy', async () => {
+    const controller = new AbortController()
+    const localLog = { info: vi.fn(), warn: vi.fn() }
+    const child = childProcess()
+    const deps = dependencies({
+      spawnProcess: () => child, isHealthy: healthyAfterSpawn(),
+      verifyModel: async () => { controller.abort(); return 'matched' },
+    })
+    await expect(ensureMlxRuntime(config, localLog, deps, controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
+    expect(localLog.info).not.toHaveBeenCalled()
+    expect(child.kill).toHaveBeenCalledExactlyOnceWith('SIGTERM')
+  })
+
+  it('does not claim or signal an already running service when reuse is cancelled', async () => {
+    const controller = new AbortController()
+    const deps = dependencies({
+      isHealthy: async () => true,
+      verifyModel: async () => { controller.abort(); return 'matched' },
+    })
+    await expect(ensureMlxRuntime(config, logger, deps, controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
+    expect(deps.spawnProcess).not.toHaveBeenCalled()
+    expect(deps.sleep).not.toHaveBeenCalled()
+  })
+})
+
+describe('confirming termination', () => {
+  const managed = resolveConfig({ autoStart: true, modelPath: '/models/qwen' })
+  function running(child: ChildProcess) {
+    return ensureMlxRuntime(managed, logger, dependencies({
+      spawnProcess: () => child,
+      isHealthy: vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true),
+    }))
+  }
+
+  it('waits for an actual exit after an error sending the graceful signal', async () => {
+    const child = childProcess()
+    child.kill = vi.fn(signal => {
+      if (signal === 'SIGTERM') child.emit('error', new Error('not delivered'))
+      if (signal === 'SIGKILL') child.emit('exit', null, 'SIGKILL')
+      return signal === 'SIGKILL'
+    })
+    const runtime = await running(child)
+    await Promise.all([runtime.dispose(), runtime.dispose()])
+    expect(child.kill).toHaveBeenCalledTimes(2)
+    expect(child.kill).toHaveBeenNthCalledWith(1, 'SIGTERM')
+    expect(child.kill).toHaveBeenNthCalledWith(2, 'SIGKILL')
+  })
+
+  it('never reports successful shutdown without a confirmed exit', async () => {
+    const child = childProcess()
+    child.kill = vi.fn(() => false)
+    const handle = await running(child)
+    await expect(handle.dispose()).rejects.toThrow(/confirm managed server shutdown/)
+    await expect(handle.dispose()).rejects.toThrow(/confirm managed server shutdown/)
+    expect(child.kill).toHaveBeenCalledTimes(2)
+    child.emit('exit', 0, null)
+  })
+
+  it('does not signal a process when initial spawn fails without a pid', async () => {
+    const child = new EventEmitter() as ChildProcess
+    child.kill = vi.fn()
+    await expect(ensureMlxRuntime(managed, logger, dependencies({
+      spawnProcess() {
+        queueMicrotask(() => child.emit('error', new Error('synthetic spawn failure')))
+        return child
+      },
+    }))).rejects.toThrow(/synthetic spawn failure/)
     expect(child.kill).not.toHaveBeenCalled()
   })
 })

@@ -151,3 +151,66 @@ describe('CC Switch SSE compatibility', () => {
     }
   })
 })
+
+describe('selective SSE edits', () => {
+  it('keeps non-target bytes, numeric identifiers, comments, mixed newlines and unterminated data', () => {
+    const source = ': local\r\nid: 42\ndata:  { "id" : 9007199254740993, "choices" : [] }\r\n\n' +
+      'data: {"choices":[{"delta":{"content":"reasoning_content and reasoning"}}]}\r\r' +
+      'event: end\rdata: [DONE]'
+    expect(normalizeCcSwitchSseBlock(source)).toBe(source)
+  })
+
+  it('only edits the two conflicting aliases, with no numeric re-encoding even on a matching line', () => {
+    const pre = 'id: 1\r\ndata: {"id":9007199254740993, "score":1.000000000000000001e-03,"choices":[{"delta":'
+    const post = ',"finish_reason":null}],"meta":{"reasoning":true,"reasoning_content":null}}\r\n\n'
+    const delta = '{"reasoning":9007199254740999,"reasoning_content":null,"content":"中文 🌿"}'
+    expect(normalizeCcSwitchSseBlock(pre + delta + post)).toBe(
+      pre + '{"reasoning_content":9007199254740999,"content":"中文 🌿"}' + post,
+    )
+  })
+
+  it('preserves escaped text, unrelated nested aliases and each choice separately', () => {
+    const before = 'data: {"choices":[{"delta":{"reasoning_content":"ok","reasoning":"old"}},'
+    const last = '{"delta":{"content":"comma, brace }, quote \\" ","reasoning":"new","reasoning_content":null}}]}'
+    const event = before + '{"nested":{"delta":{"reasoning":"old","reasoning_content":null}}},' + last
+    expect(normalizeCcSwitchSseBlock(event)).toBe(event.replace(',"reasoning":"old"', '')
+      .replace('"reasoning":"new","reasoning_content":null', '"reasoning_content":"new"'))
+  })
+
+  it('leaves an ambiguous multi-line data event, malformed input and adjacent comments untouched', () => {
+    const source = 'data: {"choices":[{"delta":{"reasoning":1,"reasoning_content":null}}]}\n' +
+      'data: continuation\n\n: next\r\ndata: {\r\n\r\ndata: [DONE]\r\n\r\n'
+    expect(normalizeCcSwitchSseBlock(source)).toBe(source)
+  })
+})
+
+describe('message boundaries after removing old tool results', () => {
+  const plain = (content: string) => ({ role: 'assistant', content })
+  const tool = { role: 'tool', content: 'synthetic result' }
+  const strip = (...messages: unknown[]) => {
+    const input = { messages }
+    sanitizeCcSwitchChatRequest(input)
+    return input.messages.slice(1)
+  }
+  it('joins text belonging to the same tool-assisted answer with one blank line', () => {
+    const first = { ...plain('First.'), tool_calls: [{ type: 'function' }] }
+    const last = plain('Last.')
+    expect(strip(first, tool, last)).toEqual([plain('First.\n\nLast.')])
+    expect(strip(first, { role: 'function', content: 'old' }, last)).toEqual([plain('First.\n\nLast.')])
+    expect(first.content).toBe('First.')
+  })
+
+  it('preserves ordinary adjacent messages, named authors and mixed content boundaries', () => {
+    const first = plain('First.')
+    const last = plain('Last.')
+    const named = { ...first, name: 'writer' }
+    const mixed = { role: 'assistant', content: [{ type: 'text', text: 'mixed' }] }
+    const annotated = { ...last, annotations: [] }
+    expect(strip(first, last)).toEqual([first, last])
+    expect(strip(named, tool, last)).toEqual([named, last])
+    expect(strip(first, tool, mixed)).toEqual([first, mixed])
+    expect(strip(first, tool, annotated)).toEqual([first, annotated])
+    expect(strip(first, { role: 'system', content: 'system' }, last)).toEqual([first, last])
+    expect(strip(first, tool, { role: 'user', content: 'next' })).toEqual([first, { role: 'user', content: 'next' }])
+  })
+})
